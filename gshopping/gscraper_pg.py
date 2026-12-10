@@ -690,16 +690,21 @@ def insert_to_postgres(product_results, seller_results):
     def execute_transaction(conn, cursor):
         create_tables_if_needed()
 
-        # We always want to upsert completed products to database, even if share URL was not extracted
+        # We always want to upsert completed products to database, even if share URL was not extracted.
+        # Exclude transient CAPTCHA failures so they never overwrite existing valid google_shopping_results rows
+        # or delete existing google_shopping_sellers rows.
         retry_product_ids = set()
         valid_product_results = []
         for r in product_results or []:
+            r_status = str(r.get("status", "")).strip().lower()
+            if r_status == "captcha_failed":
+                continue
             valid_product_results.append(r)
 
-        # Gather all product_ids to clean up pre-existing competitor/seller records
-        if product_results:
+        # Gather product_ids from non-captcha results to clean up pre-existing competitor/seller records
+        if valid_product_results:
             parsed_prod_ids = []
-            for r in product_results:
+            for r in valid_product_results:
                 pid = r.get("product_id")
                 if pid:
                     try:
@@ -808,6 +813,21 @@ def insert_to_postgres(product_results, seller_results):
                         typical_price_high_val = None
 
                 full_url = resolved_urls[idx]
+                r_status_lower = str(r.get("status", "")).strip().lower()
+                raw_prod_url = _clean_str(r.get("product_url"), 2048, default=None)
+                raw_full_url = _clean_str(full_url, 2048, default=None)
+                is_valid_gs_url = bool(
+                    raw_prod_url and (
+                        raw_prod_url.startswith("https://www.google.com/search?ibp=oshop")
+                        or raw_prod_url.startswith("https://share.google/")
+                    )
+                )
+                if r_status_lower in (
+                    "no_products", "no_match", "selection_error",
+                    "product_not_clickable", "error", "timeout_error"
+                ) and not is_valid_gs_url:
+                    raw_prod_url = None
+                    raw_full_url = None
 
                 prod_values.append((
                      _clean_int(r.get("product_id")),
@@ -835,8 +855,8 @@ def insert_to_postgres(product_results, seller_results):
                      json.dumps(parse_jsonb_field(r.get("attributes"))),
                      _clean_str(r.get("last_response"), default=''),
                      _clean_str(r.get("osb_url_match"), 1024),
-                     _clean_str(r.get("product_url"), 2048),
-                     _clean_str(full_url, 2048),
+                     raw_prod_url,
+                     raw_full_url,
                      _clean_str(r.get("cid"), 64),
                      _clean_str(r.get("pid"), 64),
                      int(r.get("osb_position", 0) or 0),
@@ -4776,8 +4796,10 @@ def process_chunk(df, chunk_id, total_chunks, round_id=1, output_dir='output', w
                         if 'card_index' not in scraped_data:
                             scraped_data['card_index'] = 1
                         
-                        # Queue the scraped data for batch database writing
-                        db_queue.put(scraped_data)
+                        # Queue non-captcha results for batch database writing;
+                        # captcha_failed items are released back to pending via release_claimed_products.
+                        if str(scraped_data.get('status', '')).strip().lower() != 'captcha_failed':
+                            db_queue.put(scraped_data)
 
                         # Add to thread-safe results for local CSV files
                         with results_lock:
