@@ -26,6 +26,7 @@ import pandas as pd
 import argparse
 import re
 import shutil
+import tempfile
 import math
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 import pymysql
@@ -2637,6 +2638,9 @@ def get_chrome_major_version():
         print(f"Error detecting Chrome version: {e}")
     return None
 
+_DRIVER_INIT_LOCK = threading.Lock()
+
+
 def setup_driver(max_attempts=3, base_delay=4, headless=False, use_free_proxies=False):
     last_err = None
     
@@ -2696,14 +2700,26 @@ def setup_driver(max_attempts=3, base_delay=4, headless=False, use_free_proxies=
                 uc_kwargs["version_main"] = major_ver
             
             if chromedriver_bin and os.path.exists(chromedriver_bin):
-                uc_kwargs["driver_executable_path"] = chromedriver_bin
-                print(f"✓ Using pre-configured ChromeDriver binary: {chromedriver_bin}")
+                # Give each worker thread its own copy of chromedriver so undetected_chromedriver's
+                # in-place binary patching does not hit [Errno 26] Text file busy under concurrency.
+                thread_driver_dir = os.path.join(
+                    tempfile.gettempdir(),
+                    f"chromedriver_{os.getpid()}_{threading.get_ident()}"
+                )
+                os.makedirs(thread_driver_dir, exist_ok=True)
+                thread_chromedriver_bin = os.path.join(thread_driver_dir, os.path.basename(chromedriver_bin))
+                if not os.path.exists(thread_chromedriver_bin):
+                    shutil.copy2(chromedriver_bin, thread_chromedriver_bin)
+                    os.chmod(thread_chromedriver_bin, 0o755)
+                uc_kwargs["driver_executable_path"] = thread_chromedriver_bin
+                print(f"✓ Using per-thread ChromeDriver binary: {thread_chromedriver_bin}")
                 
             if chrome_bin and os.path.exists(chrome_bin):
                 uc_kwargs["browser_executable_path"] = chrome_bin
                 print(f"✓ Using pre-configured Chrome binary: {chrome_bin}")
 
-            driver = uc.Chrome(**uc_kwargs)
+            with _DRIVER_INIT_LOCK:
+                driver = uc.Chrome(**uc_kwargs)
 
             # Wait up to 5 seconds for initial browser window to attach
             start_w = time.time()
