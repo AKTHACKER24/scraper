@@ -31,7 +31,7 @@ on:
       total_chunks:
         description: "Parallel workers to run in this account"
         required: true
-        default: "20"
+        default: "5"
         type: string
       products_per_hour:
         description: "Expected products per worker per hour"
@@ -81,7 +81,7 @@ jobs:
           python-version: "3.10"
 
       - name: Install dependencies
-        run: pip install pymysql cryptography pandas
+        run: pip install pymysql cryptography pandas python-dotenv
 
       - name: Reset errors if requested
         if: ${{ (github.event.inputs.reset_errors == 'true') && (github.event.inputs.run_depth == '1' || github.event.inputs.run_depth == '') }}
@@ -165,21 +165,31 @@ jobs:
           pip install \
             selenium==4.18.1 \
             undetected-chromedriver==3.5.5 \
-            webdriver-manager \
             pandas==2.1.4 \
             beautifulsoup4==4.12.2 \
             requests==2.31.0 \
             lxml==4.9.3 \
-            fake-useragent==1.4.0 \
             python-dateutil==2.8.2 \
             pymysql==1.1.0 \
             cryptography \
             SQLAlchemy==2.0.25 \
             python-dotenv
 
+      - name: Validate dependencies and imports
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python -u gshopping/gscraper_pg.py --check-deps
+
       - name: Run scraper worker directly to MySQL
         env:
           DISPLAY: :99
+          PYTHONPATH: ${{ github.workspace }}
+          MAX_WORKERS: "1"
+          MIN_REQUEST_INTERVAL: "4.0"
+          RETRY_COOLDOWN_MINUTES: "30"
+          PAGE_LOAD_TIMEOUT: "45"
+          SCRIPT_TIMEOUT: "30"
           FTP_HOST: ${{ secrets.FTP_HOST }}
           FTP_PORT: ${{ secrets.FTP_PORT }}
           FTP_USER: ${{ secrets.FTP_USER }}
@@ -204,6 +214,7 @@ jobs:
             --total-chunks "$TOTAL_WORKERS" \
             --products-per-hour "$PRODUCTS_PER_HOUR" \
             --max-runtime-hours "$MAX_RUNTIME_HOURS" \
+            --max-workers "${MAX_WORKERS:-1}" \
             --worker-id "$SCRAPER_WORKER_ID" \
             --start-sales "${{ github.event.inputs.start_sales }}" \
             --start-id "${{ github.event.inputs.start_id }}" \

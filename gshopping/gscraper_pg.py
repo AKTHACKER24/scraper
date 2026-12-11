@@ -176,13 +176,44 @@ def get_site_display_and_is_me(competitor_name, seller_name, seller_url, base_ur
     return display, is_me
 
 
+TRANSIENT_FAILURE_STATUSES = {
+    "captcha_failed",
+    "error",
+    "timeout_error",
+    "selection_error",
+    "product_not_clickable",
+    "no_offers_found",
+}
+NO_PRODUCTS_STATUSES = {"no_products", "no_match"}
+
+
+def is_valid_google_shopping_url(url):
+    """Return True only for validated Google Shopping product/share URLs."""
+    if not url:
+        return False
+    u = str(url).strip()
+    return u.startswith("https://www.google.com/search?ibp=oshop") or u.startswith("https://share.google/")
+
+
+def is_raw_google_search_url(url):
+    """Return True if URL is a raw Google search results page rather than a seller/product URL."""
+    if not url:
+        return False
+    u = str(url).strip().lower()
+    if is_valid_google_shopping_url(u):
+        return False
+    return ("google.com/search?" in u or "google.com/sorry" in u)
+
+
 def initialize_product_result(product_id, keyword, product_url):
+    safe_product_url = product_url if is_valid_google_shopping_url(product_url) else ''
     return {
         'product_id': product_id,
         'keyword': keyword,
         'url': product_url,
         'last_response': '',
-        'product_url': product_url,
+        'osb_url_match': '',
+        'product_url': safe_product_url,
         'seller': '',
         'product_name': '',
         'cid': '',
@@ -627,7 +658,7 @@ def create_tables_if_needed():
                 pass
 
 
-def insert_to_postgres(product_results, seller_results):
+def insert_to_postgres(product_results, seller_results, worker_id=None):
     def parse_jsonb_field(val):
         if not val:
             return {}
@@ -691,44 +722,73 @@ def insert_to_postgres(product_results, seller_results):
     def execute_transaction(conn, cursor):
         create_tables_if_needed()
 
-        # We always want to upsert completed products to database, even if share URL was not extracted.
-        # Exclude transient CAPTCHA failures so they never overwrite existing valid google_shopping_results rows
-        # or delete existing google_shopping_sellers rows.
-        retry_product_ids = set()
-        valid_product_results = []
+        # Exclude transient failures (CAPTCHA, timeouts, errors, click/offer errors) so they
+        # never overwrite existing valid google_shopping_results rows or delete google_shopping_sellers.
+        # For no_products / no_match, preserve any pre-existing valid google_shopping_results record.
+        excluded_product_ids = set()
+        candidate_results = []
         for r in product_results or []:
             r_status = str(r.get("status", "")).strip().lower()
-            if r_status == "captcha_failed":
+            p_id = _clean_int(r.get("product_id"))
+            if r_status in TRANSIENT_FAILURE_STATUSES:
+                if p_id is not None:
+                    excluded_product_ids.add(str(p_id))
+                continue
+            candidate_results.append(r)
+
+        # Check existing valid google_shopping_results before writing no_products / no_match
+        existing_valid_pids = set()
+        no_prod_pids = sorted(list({
+            _clean_int(r.get("product_id"))
+            for r in candidate_results
+            if str(r.get("status", "")).strip().lower() in NO_PRODUCTS_STATUSES and _clean_int(r.get("product_id")) is not None
+        }))
+        if no_prod_pids:
+            placeholders = ", ".join(["%s"] * len(no_prod_pids))
+            cursor.execute(
+                f"""
+                SELECT DISTINCT product_id
+                FROM google_shopping_results
+                WHERE product_id IN ({placeholders})
+                  AND (
+                      (google_seller_page_url IS NOT NULL AND google_seller_page_url != ''
+                       AND (google_seller_page_url LIKE 'https://www.google.com/search?ibp=oshop%%'
+                            OR google_seller_page_url LIKE 'https://share.google/%%'))
+                      OR osb_url_match = 'Yes'
+                  )
+                """,
+                tuple(no_prod_pids),
+            )
+            existing_valid_pids = {row[0] for row in cursor.fetchall()}
+
+        valid_product_results = []
+        for r in candidate_results:
+            r_status = str(r.get("status", "")).strip().lower()
+            p_id = _clean_int(r.get("product_id"))
+            if r_status in NO_PRODUCTS_STATUSES and p_id in existing_valid_pids:
+                excluded_product_ids.add(str(p_id))
                 continue
             valid_product_results.append(r)
 
-        # Gather product_ids from non-captcha results to clean up pre-existing competitor/seller records
+        # Gather product_ids from writable results to clean up pre-existing seller records
         if valid_product_results:
             parsed_prod_ids = []
             for r in valid_product_results:
-                pid = r.get("product_id")
-                if pid:
-                    try:
-                        if isinstance(pid, str):
-                            pid_str = pid.strip()
-                            if '.' in pid_str:
-                                pid = float(pid_str)
-                            else:
-                                pid = int(pid_str)
-                        if isinstance(pid, (int, float)):
-                            parsed_prod_ids.append(int(pid))
-                    except (ValueError, TypeError):
-                        pass
+                pid = _clean_int(r.get("product_id"))
+                if pid is not None:
+                    parsed_prod_ids.append(pid)
             prod_ids = sorted(list(set(parsed_prod_ids)))
             if prod_ids:
-                # Delete existing sellers for these products to prevent duplicate or stale entries
                 placeholders = ", ".join(["%s"] * len(prod_ids))
                 cursor.execute(f"DELETE FROM google_shopping_sellers WHERE product_id IN ({placeholders})", tuple(prod_ids))
 
         # 1. Upsert google_shopping_results
         if valid_product_results:
-            # Resolve short share URLs concurrently first
-            urls_to_resolve = [r.get("product_url", "") for r in valid_product_results]
+            # Resolve only validated Google Shopping URLs (never raw search URLs)
+            urls_to_resolve = [
+                r.get("product_url", "") if is_valid_google_shopping_url(r.get("product_url", "")) else ""
+                for r in valid_product_results
+            ]
             resolved_urls = resolve_urls_concurrently(urls_to_resolve)
 
             prod_insert = """
@@ -763,9 +823,9 @@ def insert_to_postgres(product_results, seller_results):
                     popular_url = VALUES(popular_url),
                     other_attributes = VALUES(other_attributes),
                     last_response = VALUES(last_response),
-                    osb_url_match = VALUES(osb_url_match),
-                    google_seller_page_url = VALUES(google_seller_page_url),
-                    google_seller_page_full_url = VALUES(google_seller_page_full_url),
+                    osb_url_match = IF(VALUES(osb_url_match) IS NOT NULL AND VALUES(osb_url_match) != '', VALUES(osb_url_match), osb_url_match),
+                    google_seller_page_url = IF(VALUES(google_seller_page_url) IS NOT NULL AND VALUES(google_seller_page_url) != '', VALUES(google_seller_page_url), google_seller_page_url),
+                    google_seller_page_full_url = IF(VALUES(google_seller_page_full_url) IS NOT NULL AND VALUES(google_seller_page_full_url) != '', VALUES(google_seller_page_full_url), google_seller_page_full_url),
                     cid = VALUES(cid),
                     pid = VALUES(pid),
                     osb_position = VALUES(osb_position),
@@ -814,21 +874,13 @@ def insert_to_postgres(product_results, seller_results):
                         typical_price_high_val = None
 
                 full_url = resolved_urls[idx]
-                r_status_lower = str(r.get("status", "")).strip().lower()
                 raw_prod_url = _clean_str(r.get("product_url"), 2048, default=None)
                 raw_full_url = _clean_str(full_url, 2048, default=None)
-                is_valid_gs_url = bool(
-                    raw_prod_url and (
-                        raw_prod_url.startswith("https://www.google.com/search?ibp=oshop")
-                        or raw_prod_url.startswith("https://share.google/")
-                    )
-                )
-                if r_status_lower in (
-                    "no_products", "no_match", "selection_error",
-                    "product_not_clickable", "error", "timeout_error"
-                ) and not is_valid_gs_url:
+                if not is_valid_google_shopping_url(raw_prod_url):
                     raw_prod_url = None
                     raw_full_url = None
+                elif not is_valid_google_shopping_url(raw_full_url):
+                    raw_full_url = raw_prod_url
 
                 prod_values.append((
                      _clean_int(r.get("product_id")),
@@ -877,7 +929,7 @@ def insert_to_postgres(product_results, seller_results):
         valid_seller_results = []
         for r in seller_results or []:
             p_code = str(r.get("product_id", r.get("product_code", ""))).strip()
-            if p_code not in retry_product_ids:
+            if p_code not in excluded_product_ids:
                 valid_seller_results.append(r)
 
         if valid_seller_results:
@@ -1055,38 +1107,45 @@ def insert_to_postgres(product_results, seller_results):
 
         # 3. Transactionally update scraping_status in osb_products table
         if product_results:
+            supports_claims = _supports_claim_columns(cursor)
+            resolved_worker_id = _get_worker_id(worker_id) if worker_id else None
             for r in product_results:
                 p_id = _clean_int(r.get("product_id"))
                 if p_id is None:
                     continue
                 status_lower = str(r.get("status", "")).strip().lower()
                 prod_url = str(r.get("product_url", "") or "").strip()
-                is_valid_google_url = (
-                    prod_url.startswith("https://www.google.com/search?ibp=oshop") or
-                    prod_url.startswith("https://share.google/")
-                )
+                is_valid_google_url = is_valid_google_shopping_url(prod_url)
 
-                if str(p_id) in retry_product_ids or p_id in retry_product_ids:
-                    scr_status = 'pending'
-                    err_msg = 'Invalid product URL, retrying'
-                    is_error = False
-                elif status_lower in ('completed', 'product_found') and not is_valid_google_url and status_lower not in ('no_products', 'no_match'):
-                    scr_status = 'pending'
-                    err_msg = 'Invalid Google Shopping URL (kept pending)'
-                    is_error = False
-                elif status_lower == 'completed' or status_lower == 'product_found':
+                if status_lower in NO_PRODUCTS_STATUSES:
+                    scr_status = status_lower
+                    raw_msg = r.get('last_response') or f"Scrape ended with status: {status_lower}"
+                    err_msg = _clean_str(raw_msg, 1024, default=None)
+                    is_retryable_failure = False
+                elif status_lower in ('completed', 'product_found') and is_valid_google_url:
                     scr_status = 'completed'
                     err_msg = None
-                    is_error = False
+                    is_retryable_failure = False
+                elif status_lower in ('completed', 'product_found') and not is_valid_google_url:
+                    # Completed extraction without a valid Google Shopping URL: keep pending for retry
+                    scr_status = 'pending'
+                    err_msg = 'Invalid or missing Google Shopping URL (kept pending)'
+                    is_retryable_failure = True
                 else:
-                    scr_status = 'error'
+                    scr_status = 'pending'
                     raw_err = r.get('last_response') or f"Scrape ended with status: {status_lower}"
                     err_msg = _clean_str(raw_err, 1024, default=None)
-                    is_error = True
+                    is_retryable_failure = True
 
-                if _supports_claim_columns(cursor):
-                    if is_error:
-                        cursor.execute("""
+                if supports_claims:
+                    claim_guard = ""
+                    claim_params = ()
+                    if resolved_worker_id:
+                        claim_guard = " AND (claimed_by = %s OR claimed_by IS NULL)"
+                        claim_params = (resolved_worker_id,)
+
+                    if is_retryable_failure:
+                        cursor.execute(f"""
                             UPDATE osb_products
                             SET scraping_status = 'pending',
                                 retry_count = retry_count + 1,
@@ -1094,20 +1153,20 @@ def insert_to_postgres(product_results, seller_results):
                                 error_message = %s,
                                 claimed_by = NULL,
                                 claimed_at = NULL
-                            WHERE product_id = %s
-                        """, (err_msg, p_id))
+                            WHERE product_id = %s{claim_guard}
+                        """, (err_msg, p_id, *claim_params))
                     else:
-                        cursor.execute("""
+                        cursor.execute(f"""
                             UPDATE osb_products
                             SET scraping_status = %s,
                                 last_attempt = CURRENT_TIMESTAMP(),
                                 error_message = %s,
                                 claimed_by = NULL,
                                 claimed_at = NULL
-                            WHERE product_id = %s
-                        """, (scr_status, err_msg, p_id))
+                            WHERE product_id = %s{claim_guard}
+                        """, (scr_status, err_msg, p_id, *claim_params))
                 else:
-                    if is_error:
+                    if is_retryable_failure:
                         cursor.execute("""
                             UPDATE osb_products
                             SET scraping_status = 'pending',
@@ -1475,8 +1534,15 @@ def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60):
         )
         has_priority = cursor.fetchone()[0] > 0
 
-        # Atomic SELECT then UPDATE pattern for MySQL with retry queue ordering
-        where_clause = "p.status = 1 AND p.scraping_status = %s"
+        max_retry_count = _env_int("MAX_RETRY_COUNT", 5)
+        retry_cooldown_minutes = _env_int("RETRY_COOLDOWN_MINUTES", 30)
+
+        # Atomic SELECT then UPDATE pattern for MySQL with retry queue ordering and cooldown
+        where_clause = (
+            "p.status = 1 AND p.scraping_status = %s "
+            "AND COALESCE(p.retry_count, 0) < %s "
+            "AND (COALESCE(p.retry_count, 0) = 0 OR p.last_attempt IS NULL OR p.last_attempt < NOW() - INTERVAL %s MINUTE)"
+        )
         if has_priority:
             where_clause += " AND p.priority > 0"
 
@@ -1484,7 +1550,7 @@ def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60):
             f"""
             SELECT p.product_id
             FROM osb_products p
-            LEFT JOIN google_shopping_results r ON p.product_id = r.product_id AND r.card_index = 0
+            LEFT JOIN google_shopping_results r ON p.product_id = r.product_id AND r.card_index = 1
             WHERE {where_clause}
             ORDER BY p.priority DESC, 
                      CASE WHEN r.google_seller_page_url IS NULL OR r.google_seller_page_url = '' THEN 0 ELSE 1 END ASC,
@@ -1494,7 +1560,7 @@ def claim_pending_products_from_db(limit=30, worker_id=None, ttl_minutes=60):
             LIMIT %s
             FOR UPDATE OF p SKIP LOCKED
             """,
-            (PENDING_STATUS, int(limit))
+            (PENDING_STATUS, max_retry_count, retry_cooldown_minutes, int(limit))
         )
         picked_ids = [row[0] for row in cursor.fetchall()]
 
@@ -1898,6 +1964,7 @@ def release_claimed_products(product_ids, worker_id=None, reason="not_processed"
                 UPDATE osb_products
                 SET scraping_status = 'pending',
                     retry_count = retry_count + 1,
+                    last_attempt = NOW(),
                     claimed_by = NULL,
                     claimed_at = NULL,
                     error_message = %s
@@ -1949,9 +2016,6 @@ def reset_error_products_to_pending():
         create_tables_if_needed()
         cursor.execute(
             "UPDATE osb_products SET scraping_status = 'pending', claimed_at = NULL, claimed_by = NULL WHERE scraping_status = 'error'"
-        )
-        cursor.execute(
-            "UPDATE google_shopping_results SET google_seller_page_url = NULL, google_seller_page_full_url = NULL WHERE status IN ('selection_error', 'product_not_clickable', 'no_products', 'captcha_failed')"
         )
         conn.commit()
         affected_rows = cursor.rowcount
@@ -2400,35 +2464,122 @@ PRODUCT_FINAL_COLUMNS = [
     "best_price_url",
     "popular_url"
 ]
-# Import the existing captcha solving functions (audio solver fallback)
+# Import optional captcha module using package-aware resolution.
+# Automated CAPTCHA solving is disabled by default; when a CAPTCHA or access
+# restriction is encountered, the worker stops the affected request gracefully.
+_SOLVECAPTCHA_IMPORT_ERROR = None
 try:
-    from solvecaptcha import solve_recaptcha_audio
-except ImportError:
-    # If solvecaptcha is not in same directory, try to import from current directory
-    import importlib.util
-    import sys
-    
-    # Add current directory to path
-    sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-    
-    try:
-        from solvecaptcha import solve_recaptcha_audio
-    except ImportError:
-        print("Warning: solvecaptcha module not found. Captcha solving will be disabled.")
-        
-        # Define a dummy function if module is not available
+    from gshopping.solvecaptcha import solve_recaptcha_audio
+except ImportError as pkg_err:
+    _pkg_missing = getattr(pkg_err, "name", None)
+    if _pkg_missing and _pkg_missing not in ("gshopping", "gshopping.solvecaptcha", "solvecaptcha"):
+        _SOLVECAPTCHA_IMPORT_ERROR = f"missing optional dependency '{_pkg_missing}': {pkg_err}"
+    else:
+        _gshopping_dir = os.path.dirname(os.path.abspath(__file__))
+        if _gshopping_dir not in sys.path:
+            sys.path.append(_gshopping_dir)
+        try:
+            from solvecaptcha import solve_recaptcha_audio
+        except ImportError as local_err:
+            _local_missing = getattr(local_err, "name", None)
+            if _local_missing and _local_missing != "solvecaptcha":
+                _SOLVECAPTCHA_IMPORT_ERROR = f"missing optional dependency '{_local_missing}': {local_err}"
+            else:
+                _SOLVECAPTCHA_IMPORT_ERROR = f"solvecaptcha module unavailable: {local_err}"
+
+    if _SOLVECAPTCHA_IMPORT_ERROR is not None:
         def solve_recaptcha_audio(driver):
-            print("Captcha solving module not available. Please install solvecaptcha.")
-            return "failed"
+            return "disabled"
+
+
+def validate_dependencies(require_browser=True):
+    """Validate required runtime dependencies and report optional module status."""
+    import importlib
+
+    required_core = [
+        ("pymysql", "pymysql"),
+        ("pandas", "pandas"),
+        ("requests", "requests"),
+        ("bs4", "beautifulsoup4"),
+        ("dotenv", "python-dotenv"),
+    ]
+    missing_core = []
+    for mod_name, pkg_name in required_core:
+        try:
+            importlib.import_module(mod_name)
+        except ImportError as exc:
+            missing_core.append(f"{pkg_name} ({exc})")
+
+    missing_browser = []
+    if require_browser:
+        for mod_name, pkg_name in [
+            ("selenium", "selenium"),
+            ("undetected_chromedriver", "undetected-chromedriver"),
+        ]:
+            try:
+                importlib.import_module(mod_name)
+            except ImportError as exc:
+                missing_browser.append(f"{pkg_name} ({exc})")
+
+        for env_key in ("CHROME_BIN", "CHROMEDRIVER_BIN"):
+            bin_path = os.environ.get(env_key, "").strip()
+            if bin_path and not os.path.exists(bin_path):
+                missing_browser.append(f"{env_key}={bin_path} (path not found)")
+
+    optional_status = {}
+    for mod_name in ("pydub", "speech_recognition"):
+        try:
+            importlib.import_module(mod_name)
+            optional_status[mod_name] = "available"
+        except ImportError:
+            optional_status[mod_name] = "not installed (optional)"
+
+    if _SOLVECAPTCHA_IMPORT_ERROR:
+        optional_status["gshopping.solvecaptcha"] = _SOLVECAPTCHA_IMPORT_ERROR
+    else:
+        optional_status["gshopping.solvecaptcha"] = "available (automated solving disabled by default)"
+
+    ok = not missing_core and not missing_browser
+    return {
+        "ok": ok,
+        "missing_core": missing_core,
+        "missing_browser": missing_browser,
+        "optional": optional_status,
+    }
 
 
 # ─── Human-like delay helper ───
 def _human_delay(mean=None, std=None, minimum=2):
-    """Sleep for a Gaussian-distributed duration to mimic human behavior."""
-    delay_mean = mean if mean is not None else _env_float("SCRAPE_DELAY_MEAN", 4.0)
+    """Sleep for a Gaussian-distributed duration respecting configured minimum interval."""
+    delay_mean = mean if mean is not None else _env_float("SCRAPE_DELAY_MEAN", 5.0)
     delay_std = std if std is not None else _env_float("SCRAPE_DELAY_STD", 1.5)
-    delay = max(minimum, random.gauss(delay_mean, delay_std))
+    min_interval = _env_float("MIN_REQUEST_INTERVAL", float(minimum))
+    delay = max(float(minimum), min_interval, random.gauss(delay_mean, delay_std))
     time.sleep(delay)
+
+
+def _compute_backoff_seconds(attempt, base_delay=None, max_delay=None):
+    """Compute bounded exponential backoff with jitter."""
+    base = base_delay if base_delay is not None else _env_float("BACKOFF_BASE_SECONDS", 5.0)
+    cap = max_delay if max_delay is not None else _env_float("BACKOFF_MAX_SECONDS", 120.0)
+    exp = min(cap, base * (2 ** max(0, int(attempt) - 1)))
+    return exp + random.uniform(0.5, min(3.0, exp * 0.2))
+
+
+def cleanup_driver(driver):
+    """Safely quit WebDriver and remove any per-thread temporary chromedriver directory."""
+    if driver is None:
+        return
+    temp_dir = getattr(driver, "_temp_driver_dir", None)
+    try:
+        driver.quit()
+    except Exception:
+        pass
+    if temp_dir and os.path.isdir(temp_dir):
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception:
+            pass
 
 def parse_platform_from_user_agent(user_agent):
     ua = (user_agent or "").lower()
@@ -2643,20 +2794,9 @@ _DRIVER_INIT_LOCK = threading.Lock()
 
 def setup_driver(max_attempts=3, base_delay=4, headless=False, use_free_proxies=False):
     last_err = None
-    
-    proxy_manager = None
-    if use_free_proxies or os.environ.get("USE_FREE_PROXIES", "").lower() == "true":
-        try:
-            from colemanfurniture_scraper.utils.proxy_manager import ProxyManager
-            proxy_manager = ProxyManager()
-            print("✓ Proxy rotation enabled via ProxyManager")
-        except Exception as p_err:
-            print(f"Warning: Failed to load ProxyManager: {p_err}")
-            
-    def build_chrome_options(proxy_server=None):
+
+    def build_chrome_options():
         options = uc.ChromeOptions()
-        # if headless or os.environ.get("HEADLESS", "").lower() == "true":
-        #     options.add_argument("--headless")
         chrome_bin = os.environ.get("CHROME_BIN")
         if chrome_bin:
             options.binary_location = chrome_bin
@@ -2667,38 +2807,31 @@ def setup_driver(max_attempts=3, base_delay=4, headless=False, use_free_proxies=
         options.add_argument("--window-size=1366,768")
         options.add_argument("--lang=en-US")
         options.add_argument("--disable-notifications")
-        if proxy_server:
-            options.add_argument(f"--proxy-server={proxy_server}")
         return options
+
+    page_load_timeout = _env_int("PAGE_LOAD_TIMEOUT", 45)
+    script_timeout = _env_int("SCRIPT_TIMEOUT", 30)
 
     for attempt in range(1, max_attempts + 1):
         driver = None
+        thread_driver_dir = None
         try:
-            proxy_server = None
-            if proxy_manager:
-                try:
-                    proxy_server = proxy_manager.get_proxy_for_google()
-                    if proxy_server:
-                        print(f"✓ Using proxy for driver attempt {attempt}: {proxy_server}")
-                except Exception as g_err:
-                    print(f"Warning: Failed to fetch proxy: {g_err}")
-
-            options = build_chrome_options(proxy_server)
+            options = build_chrome_options()
             chrome_bin = os.environ.get("CHROME_BIN")
             chromedriver_bin = os.environ.get("CHROMEDRIVER_BIN")
-            
+
             major_ver = get_chrome_major_version()
-            
+
             uc_kwargs = {
                 "options": options
             }
-            
+
             if headless or os.environ.get("HEADLESS", "").lower() == "true":
                 uc_kwargs["headless"] = True
-            
+
             if major_ver:
                 uc_kwargs["version_main"] = major_ver
-            
+
             if chromedriver_bin and os.path.exists(chromedriver_bin):
                 # Give each worker thread its own copy of chromedriver so undetected_chromedriver's
                 # in-place binary patching does not hit [Errno 26] Text file busy under concurrency.
@@ -2713,13 +2846,19 @@ def setup_driver(max_attempts=3, base_delay=4, headless=False, use_free_proxies=
                     os.chmod(thread_chromedriver_bin, 0o755)
                 uc_kwargs["driver_executable_path"] = thread_chromedriver_bin
                 print(f"✓ Using per-thread ChromeDriver binary: {thread_chromedriver_bin}")
-                
+
             if chrome_bin and os.path.exists(chrome_bin):
                 uc_kwargs["browser_executable_path"] = chrome_bin
                 print(f"✓ Using pre-configured Chrome binary: {chrome_bin}")
 
             with _DRIVER_INIT_LOCK:
                 driver = uc.Chrome(**uc_kwargs)
+
+            if thread_driver_dir:
+                driver._temp_driver_dir = thread_driver_dir
+
+            driver.set_page_load_timeout(page_load_timeout)
+            driver.set_script_timeout(script_timeout)
 
             # Wait up to 5 seconds for initial browser window to attach
             start_w = time.time()
@@ -2731,16 +2870,6 @@ def setup_driver(max_attempts=3, base_delay=4, headless=False, use_free_proxies=
                     pass
                 time.sleep(0.3)
 
-            try:
-                normalize_driver_fingerprint(driver)
-            except Exception as fe:
-                print(f"Fingerprint normalization skipped: {fe}")
-
-            try:
-                warm_google_session(driver)
-            except Exception as we:
-                print(f"Session warm-up skipped: {we}")
-
             # Verify driver is healthy/responsive before returning
             _ = driver.current_url
             return driver
@@ -2748,14 +2877,13 @@ def setup_driver(max_attempts=3, base_delay=4, headless=False, use_free_proxies=
         except Exception as e:
             last_err = e
             print(f"Driver start failed (attempt {attempt}/{max_attempts}): {str(e)}")
-            try:
-                if driver:
-                    driver.quit()
-            except Exception:
-                pass
+            if driver is not None:
+                cleanup_driver(driver)
+            elif thread_driver_dir and os.path.isdir(thread_driver_dir):
+                shutil.rmtree(thread_driver_dir, ignore_errors=True)
             if attempt < max_attempts:
-                time.sleep(base_delay * attempt + random.uniform(0, 2))
-                
+                time.sleep(_compute_backoff_seconds(attempt, base_delay=base_delay))
+
     if last_err:
         raise last_err
     raise RuntimeError("Driver start failed with unknown error")
@@ -2780,6 +2908,7 @@ def build_error_result(product_id, keyword, url, message, status="error"):
         'last_response': message,
         'status': status,
         'last_fetched_date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        'osb_url_match': '',
         'product_url': '',
         'seller': '',
         'product_name': '',
@@ -2835,10 +2964,25 @@ def detects_recaptcha(driver):
             except StaleElementReferenceException:
                 continue
 
-        # 4. Google "unusual traffic" page keywords in body text
+        # 4. Google "unusual traffic" / sorry / rate-limit page indicators
+        try:
+            curr_url = (driver.current_url or "").lower()
+            if "google.com/sorry" in curr_url or "/sorry/index" in curr_url:
+                print("Google /sorry access-restriction page detected via URL!")
+                return True
+        except Exception:
+            pass
+
         try:
             body_text = driver.find_element(By.TAG_NAME, "body").text.lower()
-            if any(kw in body_text for kw in ["unusual traffic", "not a robot", "i'm not a robot", "recaptcha"]):
+            if any(kw in body_text for kw in [
+                "unusual traffic",
+                "not a robot",
+                "i'm not a robot",
+                "recaptcha",
+                "too many requests",
+                "automated queries",
+            ]):
                 print("Google unusual-traffic / reCAPTCHA page detected via body text!")
                 return True
         except Exception:
@@ -2856,37 +3000,18 @@ def detects_recaptcha(driver):
 # In your main gscrapperci.py, update the handle_captcha function:
 
 def handle_captcha(driver, url):
-    """Handle captcha if detected with retry logic using the local audio solver fallback (solvecaptcha.py).
-    
-    Env vars:
-        CAPTCHA_MAX_RETRIES: Number of solve attempts before giving up (default: 2)
+    """Detect CAPTCHA or access restriction and stop the affected request gracefully.
+
+    Automated CAPTCHA bypass is intentionally disabled to respect access controls.
     """
-    max_retries = _env_int("CAPTCHA_MAX_RETRIES", 2)
-
-    recaptcha = detects_recaptcha(driver)
-    if not recaptcha:
-        return "no_captcha"
-
-    for attempt in range(max_retries):
-        print(f"Attempt {attempt + 1}/{max_retries} to solve captcha...")
-        
-        # Local audio solver
-        result = solve_recaptcha_audio(driver)
-        if result == "solved":
-            print("✓ Captcha solved via audio!")
+    if detects_recaptcha(driver):
+        print(f"[ACCESS_RESTRICTION] CAPTCHA or rate-limit challenge detected for {url}. Stopping request gracefully.")
+        try:
             driver.switch_to.default_content()
-            return "solved"
-        else:
-            print(f"Captcha solve attempt {attempt + 1} failed.")
-            time.sleep(2)
-            driver.switch_to.default_content()
-            if not detects_recaptcha(driver):
-                print("✓ Captcha no longer detected.")
-                return "solved"
-
-    print("All captcha solving attempts failed. Skipping product execution immediately.")
-    driver.switch_to.default_content()
-    return "failed"
+        except Exception:
+            pass
+        return "failed"
+    return "no_captcha"
 
 def start_new_driver(search_url):
     """Start a new driver and handle captcha if present"""
@@ -4438,9 +4563,12 @@ def scrape_product(driver, product_id, keyword, url, osb_url="", name="", mpn_sk
         if status_lower in {'completed', 'product_found'}:
             return results
         
-        if status_lower in {'selection_error', 'product_not_clickable', 'no_products', 'captcha_failed', 'timeout_error', 'error'}:
-            print(f"Cached URL failed with status '{status_lower}'. Resetting cached URL and falling back to search flow.")
-            reset_cached_product_url(product_id)
+        if status_lower == 'captcha_failed':
+            print("Cached URL direct scrape encountered CAPTCHA/access restriction. Preserving existing DB record and stopping.")
+            return results
+
+        if status_lower in {'selection_error', 'product_not_clickable', 'no_products', 'timeout_error', 'error'}:
+            print(f"Cached URL failed with status '{status_lower}'. Preserving existing DB record and falling back to search flow.")
 
     # 2. Search Flow (Retry sequence with custom ordering & limits)
     last_result = None
@@ -4498,9 +4626,19 @@ def scrape_product(driver, product_id, keyword, url, osb_url="", name="", mpn_sk
             last_result = phase_results
             if matched:
                 return phase_results
-            
+            if phase_results and str(phase_results[0].get('status', '')).strip().lower() == 'captcha_failed':
+                return phase_results
+
         except TimeoutException as e:
             print(f"Timeout error scraping product {product_id} in phase '{phase_name}': {str(e)}")
+            if detects_recaptcha(driver):
+                result = initialize_product_result(product_id, keyword, search_url)
+                result.update({
+                    'card_index': 1,
+                    'last_response': 'Access restriction detected after timeout',
+                    'status': 'captcha_failed'
+                })
+                return [result]
             result = initialize_product_result(product_id, keyword, search_url)
             result.update({
                 'card_index': 1,
@@ -4508,9 +4646,18 @@ def scrape_product(driver, product_id, keyword, url, osb_url="", name="", mpn_sk
                 'status': 'timeout_error'
             })
             last_result = [result]
+            time.sleep(_compute_backoff_seconds(current_phase_idx + 1))
         except Exception as e:
             print(f"Error scraping product {product_id} in phase '{phase_name}': {str(e)}")
             traceback.print_exc()
+            if detects_recaptcha(driver):
+                result = initialize_product_result(product_id, keyword, search_url)
+                result.update({
+                    'card_index': 1,
+                    'last_response': 'Access restriction detected after exception',
+                    'status': 'captcha_failed'
+                })
+                return [result]
             result = initialize_product_result(product_id, keyword, search_url)
             result.update({
                 'card_index': 1,
@@ -4662,7 +4809,7 @@ def process_chunk(df, chunk_id, total_chunks, round_id=1, output_dir='output', w
                         # Sentinel received! Flush any remaining items and exit
                         if batch_products:
                             try:
-                                insert_to_postgres(batch_products, batch_sellers)
+                                insert_to_postgres(batch_products, batch_sellers, worker_id=resolved_worker_id)
                             except Exception as db_err:
                                 print(f"[DB Writer] Final batch Postgres insert failed: {db_err}")
                                 traceback.print_exc()
@@ -4686,7 +4833,7 @@ def process_chunk(df, chunk_id, total_chunks, round_id=1, output_dir='output', w
                 
                 if should_write and batch_products:
                     try:
-                        insert_to_postgres(batch_products, batch_sellers)
+                        insert_to_postgres(batch_products, batch_sellers, worker_id=resolved_worker_id)
                     except Exception as db_err:
                         print(f"[DB Writer] Batch Postgres insert failed: {db_err}")
                         traceback.print_exc()
@@ -4781,9 +4928,9 @@ def process_chunk(df, chunk_id, total_chunks, round_id=1, output_dir='output', w
                         print(f"[Thread {thread_id}] Error scraping product {product_id}: {str(e)}")
                         traceback.print_exc()
                         scraped_data_raw = None
-                        # Mark product as error in DB immediately so it doesn't stay stuck in 'claimed'
+                        # Release product back to pending with retry increment so it doesn't stay stuck in 'claimed'
                         try:
-                            update_product_status(product_id, 'error', f'Scrape exception: {str(e)[:500]}')
+                            release_claimed_products([product_id], resolved_worker_id, reason=f"scrape_exception: {str(e)[:200]}", increment_retry=True)
                         except Exception:
                             pass
                     
@@ -4830,44 +4977,29 @@ def process_chunk(df, chunk_id, total_chunks, round_id=1, output_dir='output', w
                         consecutive_timeouts_map[thread_id] = 0
 
                     if status_lower == 'captcha_failed':
-                        # Release current product back to pending
-                        release_claimed_products([product_id], resolved_worker_id, reason="captcha_failed")
-                        
+                        # Release current product back to pending with retry increment
+                        release_claimed_products([product_id], resolved_worker_id, reason="captcha_failed", increment_retry=True)
                         captcha_failures_map[thread_id] = captcha_failures_map.get(thread_id, 0) + 1
-                        
-                        if use_free_proxies or os.environ.get("USE_FREE_PROXIES", "").lower() == "true":
-                            print(f"[Thread {thread_id}] Captcha failed on Product {product_id} with proxy. Rotating driver and continuing.")
-                            try:
-                                if driver:
-                                    driver.quit()
-                            except Exception:
-                                pass
-                            driver = None
-                            
-                            if captcha_failures_map[thread_id] >= 3:
-                                print(f"[Thread {thread_id}] !!! {captcha_failures_map[thread_id]} consecutive CAPTCHA failures. Aborting batch.")
-                                stop_event.set()
-                                break
-                        else:
-                            print(f"[Thread {thread_id}] !!! CAPTCHA detected and unable to resolve on Product {product_id}. Aborting full batch immediately so GitHub Actions can retry in a separate environment.")
-                            stop_event.set()
-                            break
+                        print(f"[Thread {thread_id}] [ACCESS_RESTRICTION] CAPTCHA/rate-limit on Product {product_id}. Stopping worker batch gracefully.")
+                        stop_event.set()
+                        break
                     else:
                         # Reset captcha failure counter on any non-captcha result
                         captcha_failures_map[thread_id] = 0
-                    
+
+                    if status_lower == 'timeout_error':
+                        backoff_s = _compute_backoff_seconds(consecutive_timeouts_map.get(thread_id, 1))
+                        print(f"[Thread {thread_id}] Timeout backoff: sleeping {backoff_s:.1f}s")
+                        time.sleep(backoff_s)
+
                     if consecutive_timeouts_map.get(thread_id, 0) >= 3:
                         print(f"[Thread {thread_id}] !!! {consecutive_timeouts_map[thread_id]} consecutive TIMEOUTS on Product {product_id}. Stopping THIS thread.")
                         break
-                    
-                    # Human-like delay between products
+
+                    # Configurable rate-limiting delay between products
                     _human_delay()
             finally:
-                try:
-                    if driver:
-                        driver.quit()
-                except Exception:
-                    pass
+                cleanup_driver(driver)
 
         # Execute workers: parallel if max_workers > 1, else sequential in the main thread
         try:
@@ -5021,6 +5153,32 @@ def process_chunk(df, chunk_id, total_chunks, round_id=1, output_dir='output', w
         # Already inserted to Postgres immediately after scraping each product.
         # insert_to_postgres(csv1_data, csv2_data)
         
+        elapsed_seconds = round(time.monotonic() - started_at, 2)
+        status_counts = {}
+        valid_url_count = 0
+        invalid_search_url_count = 0
+        for r in completed_product_results:
+            st = str(r.get('status', 'unknown')).strip().lower()
+            status_counts[st] = status_counts.get(st, 0) + 1
+            p_url = str(r.get('product_url') or '').strip()
+            if is_valid_google_shopping_url(p_url):
+                valid_url_count += 1
+            elif is_raw_google_search_url(p_url):
+                invalid_search_url_count += 1
+
+        metrics_payload = {
+            "chunk_id": chunk_id,
+            "worker_id": resolved_worker_id,
+            "claimed_count": len(df),
+            "processed_count": len(completed_product_results),
+            "unprocessed_released": len(unprocessed_pids),
+            "status_counts": status_counts,
+            "valid_seller_url_count": valid_url_count,
+            "invalid_search_url_count": invalid_search_url_count,
+            "elapsed_seconds": elapsed_seconds,
+            "avg_seconds_per_product": round(elapsed_seconds / max(1, len(completed_product_results)), 2),
+        }
+        print(f"[METRICS] {json.dumps(metrics_payload)}")
         print(f"\n✓ Chunk {chunk_id} processing completed")
         return {
             "success": True,
@@ -5074,6 +5232,7 @@ def main():
     parser.add_argument('--recursive', action='store_true', help='Run recursive chunk processing until remaining is empty')
     parser.add_argument('--max-rounds', type=int, default=10, help='Maximum recursive rounds')
     parser.add_argument('--reset-errors', action='store_true', help='Reset all error products to pending and exit')
+    parser.add_argument('--check-deps', action='store_true', help='Validate runtime dependencies and exit')
     parser.add_argument('--export-report', type=str, required=False, default=None, help='Generate reconciliation report CSV at specified path and exit')
     parser.add_argument('--claim-mode', action='store_true', help='Deprecated; DB claiming is the default unless --offset-mode is used')
     parser.add_argument('--offset-mode', action='store_true', help='Use legacy LIMIT/OFFSET chunking instead of DB claiming')
@@ -5082,7 +5241,7 @@ def main():
     parser.add_argument('--max-runtime-hours', type=float, default=_env_float("MAX_RUNTIME_HOURS", DEFAULT_MAX_RUNTIME_HOURS), help='Maximum hours this worker should process')
     parser.add_argument('--claim-ttl-minutes', type=int, default=_env_int("CLAIM_TTL_MINUTES", None), help='Release claims older than this TTL')
     parser.add_argument('--worker-id', type=str, default=os.environ.get("SCRAPER_WORKER_ID", None), help='Worker identifier stored in DB claims')
-    parser.add_argument('--max-workers', type=int, default=_env_int("MAX_WORKERS", 2), help='Number of parallel worker threads inside this chunk (default: 1, sequential)')
+    parser.add_argument('--max-workers', type=int, default=_env_int("MAX_WORKERS", 1), help='Number of parallel worker threads inside this chunk (default: 1, sequential)')
     parser.add_argument('--product-ids', type=str, default=None, help='Comma-separated list of product IDs to scrape directly')
     parser.add_argument('--total-accounts', type=int, default=8, help='Total number of GitHub accounts used for scraping')
     parser.add_argument('--use-free-proxies', action='store_true', help='Use free public proxies to scrape Google')
@@ -5092,6 +5251,12 @@ def main():
     parser.add_argument('--end-id', type=str, default=None, help='End product ID boundary for this account partition')
     
     args = parser.parse_args()
+
+    if args.check_deps:
+        dep_report = validate_dependencies(require_browser=True)
+        print("Dependency validation:", json.dumps(dep_report, indent=2))
+        sys.exit(0 if dep_report["ok"] else 1)
+
     args.claim_limit = int(args.claim_limit) if args.claim_limit is not None else None
     if args.claim_ttl_minutes is None:
         args.claim_ttl_minutes = max(DEFAULT_CLAIM_TTL_MINUTES, int(math.ceil(args.max_runtime_hours * 60)) + 120)
@@ -5125,10 +5290,15 @@ def main():
         sys.exit(0)
         
     print("=" * 60)
-    print("Google Shopping Scraper with Captcha Solving")
+    print("Google Shopping Scraper")
     print(f"Chunk: {args.chunk_id} of {args.total_chunks}")
     print(f"Recursive mode: {'Yes' if args.recursive else 'No'}")
     print("=" * 60)
+
+    dep_report = validate_dependencies(require_browser=True)
+    if not dep_report["ok"]:
+        print(f"Dependency validation failed: {json.dumps(dep_report)}")
+        sys.exit(1)
     
     
     
