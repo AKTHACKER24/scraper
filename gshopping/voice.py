@@ -22,11 +22,7 @@ recaptcha_words = [
     "twisting road", "swinging door", "glistening snow", "pouring rain", "shaking ground"
 ]
 def voicereco(AUDIO_FILE):
-    try:
-        import speech_recognition as sr
-    except ImportError as e:
-        print(f"Optional dependency 'speech_recognition' not installed: {e}")
-        return None
+    import speech_recognition as sr
 
     # Initialize recognizer
     recognizer = sr.Recognizer()

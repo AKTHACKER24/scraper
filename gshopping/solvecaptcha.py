@@ -2,10 +2,7 @@ import time
 import os
 import urllib.request
 import random
-try:
-    import pydub
-except ImportError:
-    pydub = None
+import pydub
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
@@ -41,11 +38,7 @@ recaptcha_words = [
 ]
 
 def voicereco(AUDIO_FILE):
-    try:
-        import speech_recognition as sr
-    except ImportError as e:
-        logger.warning(f"Optional dependency 'speech_recognition' not installed: {e}")
-        return None
+    import speech_recognition as sr
 
     recognizer = sr.Recognizer()
     
@@ -110,9 +103,6 @@ def download_audio_file(src, mp3_path, wav_path):
                 return False
             
             # Convert MP3 to WAV
-            if pydub is None:
-                logger.error("❌ Optional dependency 'pydub' is not installed; cannot convert audio.")
-                return False
             try:
                 sound = pydub.AudioSegment.from_mp3(mp3_path)
                 sound.export(wav_path, format="wav")
