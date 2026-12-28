@@ -241,7 +241,8 @@ jobs:
           cp all_sitemap_urls.txt "ftp_output/${COMPETITOR}/${DATE}/input/URLList${TIMESTAMP}.csv" 2>/dev/null || true
 
           # Temp: raw chunk CSVs and URL list
-          for f in chunks/*bisonoffice*.csv 2>/dev/null; do
+          shopt -s nullglob
+          for f in chunks/*bisonoffice*.csv chunks/**/*bisonoffice*.csv; do
             [ -f "$f" ] && cp "$f" "ftp_output/${COMPETITOR}/${DATE}/output/temp/" || true
           done
           cp all_sitemap_urls.txt "ftp_output/${COMPETITOR}/${DATE}/output/temp/URLListForScrap${TIMESTAMP}.csv" 2>/dev/null || true
