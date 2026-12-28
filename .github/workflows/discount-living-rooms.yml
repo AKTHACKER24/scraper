@@ -61,6 +61,7 @@ on:
         default: "0"
 
 env:
+  BATCH_ID: ${{ github.event.inputs.batch_id || '' }}
   SCRAPE_MODE: ${{ github.event.inputs.scrape_mode || 'remaining' }}
   MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
   MYSQL_PORT: ${{ secrets.MYSQL_PORT || '3306' }}
