@@ -3,6 +3,11 @@ name: Emma Mason - Product Scraper
 on:
   workflow_dispatch:
     inputs:
+      batch_id:
+        description: "Optional competitor_urls batch_id tagged by scraping-view dashboard"
+        required: false
+        type: string
+        default: ""
       url:
         description: "Base site URL"
         required: true
