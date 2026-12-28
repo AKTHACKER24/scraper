@@ -218,6 +218,10 @@ jobs:
           echo "Merging CSV files..."
           
           # Find all CSV files
+          if [ ! -d chunks ]; then
+            echo "No chunks directory found (scrape job likely failed or returned 0 rows)."
+            exit 0
+          fi
           find chunks -name "*.csv" -type f | sort > csv_files.txt
           
           if [ ! -s csv_files.txt ]; then
