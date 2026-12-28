@@ -369,7 +369,7 @@ def process_product(url: str, writer, seen: set, crawl_delay=None):
 # ================= ROBOTS.TXT CHECK =================
 
 def check_robots_txt():
-    """Check robots.txt for crawl delays and sitemap location"""
+    """Check robots.txt for crawl delays and sitemap locations"""
     robots_url = f"{CURR_URL}/robots.txt"
     log(f"Checking robots.txt: {robots_url}")
     
@@ -377,33 +377,35 @@ def check_robots_txt():
     if robots_content:
         lines = robots_content.split('\n')
         crawl_delay = None
-        sitemap_url = None
+        sitemap_urls = []
         
         for line in lines:
             line = line.strip()
-            # Handle sitemap entries - correctly parse the full URL
+            # Handle sitemap entries cleanly (ignore trailing directives like inline User-agent:)
             if line.lower().startswith('sitemap:'):
                 parts = line.split(':', 1)
                 if len(parts) > 1:
-                    potential_url = parts[1].strip()
-                    # Validate it's a proper URL
-                    if potential_url.startswith('http'):
-                        sitemap_url = potential_url
-                        log(f"Found valid sitemap in robots.txt: {sitemap_url}")
+                    tokens = parts[1].strip().split()
+                    potential_url = tokens[0] if tokens else ''
+                    if potential_url.startswith('http') and potential_url not in sitemap_urls:
+                        sitemap_urls.append(potential_url)
+                        log(f"Found valid sitemap in robots.txt: {potential_url}")
             # Handle crawl-delay entries
             elif line.lower().startswith('crawl-delay:'):
                 try:
                     parts = line.split(':', 1)
                     if len(parts) > 1:
-                        crawl_delay = float(parts[1].strip())
-                        log(f"Found Crawl-delay: {crawl_delay} seconds")
+                        tokens = parts[1].strip().split()
+                        if tokens:
+                            crawl_delay = float(tokens[0])
+                            log(f"Found Crawl-delay: {crawl_delay} seconds")
                 except (ValueError, IndexError) as e:
                     log(f"Error parsing crawl-delay: {e}")
         
-        return crawl_delay, sitemap_url
+        return crawl_delay, sitemap_urls
     
     log("No robots.txt found or couldn't fetch it")
-    return None, None
+    return None, []
 
 # ================= MAIN =================
 
@@ -413,19 +415,15 @@ def main():
     log(f"Using cloudscraper + curl_cffi for bypass")
     
     # Check robots.txt
-    crawl_delay, robots_sitemap = check_robots_txt()
+    crawl_delay, robots_sitemaps = check_robots_txt()
     
-    # Validate the sitemap URL from robots.txt
-    sitemap_index = SITEMAP_INDEX  # Default to standard sitemap
-    
-    if robots_sitemap and robots_sitemap.startswith('http'):
-        sitemap_index = robots_sitemap
-        log(f"Using sitemap from robots.txt: {sitemap_index}")
-    else:
-        if robots_sitemap:
-            log(f"Invalid sitemap URL in robots.txt: '{robots_sitemap}', using default")
-        else:
-            log(f"No valid sitemap in robots.txt, using default: {sitemap_index}")
+    # Build ordered unique list of sitemap index candidates
+    sitemap_candidates = []
+    for u in (robots_sitemaps or []):
+        if u.startswith('http') and u not in sitemap_candidates:
+            sitemap_candidates.append(u)
+    if SITEMAP_INDEX not in sitemap_candidates:
+        sitemap_candidates.append(SITEMAP_INDEX)
     
     # If crawl_delay is found in robots.txt, use it (but cap it at reasonable value)
     if crawl_delay:
@@ -436,10 +434,14 @@ def main():
     else:
         log(f"Using default request delay: {REQUEST_DELAY_BASE} seconds")
     
-    # Load sitemap index
-    log(f"Loading sitemap index: {sitemap_index}")
-    index = load_xml(sitemap_index, crawl_delay)
-    if not index:
+    # Load sitemap index, trying all candidates from robots.txt before default fallback
+    index = None
+    for sitemap_index in sitemap_candidates:
+        log(f"Loading sitemap index: {sitemap_index}")
+        index = load_xml(sitemap_index, crawl_delay)
+        if index is not None:
+            break
+    if index is None:
         log("Failed to load sitemap index")
         sys.exit(1)
     
