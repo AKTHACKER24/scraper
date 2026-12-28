@@ -3,6 +3,11 @@ name: Discount Living Rooms - Scraper (DRL / TVS / DRO / BFD)
 on:
   workflow_dispatch:
     inputs:
+      batch_id:
+        description: "Optional competitor_urls batch_id tagged by scraping-view dashboard"
+        required: false
+        type: string
+        default: ""
       target_site:
         description: "Target site to scrape"
         type: choice
