@@ -3,6 +3,21 @@ name: Shopify - Product Scraper
 on:
   workflow_dispatch:
     inputs:
+      batch_id:
+        description: "Optional competitor_urls batch_id tagged by scraping-view dashboard"
+        required: false
+        type: string
+        default: ""
+      max_total_urls:
+        description: "Optional max total URLs to scrape in this dispatch (0 = unlimited)"
+        required: false
+        type: string
+        default: "0"
+      urls_per_runner:
+        description: "Optional max URLs per GitHub Actions runner chunk"
+        required: false
+        type: string
+        default: "100"
       scrape_mode:
         description: "Scrape Mode: 'remaining' (only pending/unscraped URLs in DB) or 'full' (all URLs)"
         required: true
